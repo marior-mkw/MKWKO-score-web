@@ -395,6 +395,17 @@
     }
   }
 
+  // Cloudflare is opt-in; the original Firebase transport remains available for rollback.
+  function getConfiguredApiBaseUrl() {
+    const raw=String(window.MK_SCORE_CONFIG?.apiBaseURL || '').trim();
+    if (!raw) return '';
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return '';
+      return url.origin;
+    } catch { return ''; }
+  }
+
   async function readResponseTextWithLimit(response) {
     const declaredLength = Number(response.headers?.get?.("content-length") || 0);
     if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
@@ -438,6 +449,7 @@
 
   function createTournamentClient({ onData, onStatus }) {
     const databaseUrl = getConfiguredDatabaseUrl();
+    const apiUrl = getConfiguredApiBaseUrl();
     const location = getBoardLocation();
     const demoMode = window.MK_SCORE_CONFIG?.demoMode === true;
     const pollInterval = safeInteger(
@@ -462,9 +474,11 @@
       boardId: location?.boardId || ""
     };
 
-    const endpoint = databaseUrl && location
-      ? `${databaseUrl}/guilds/${encodeURIComponent(location.guildId)}/boards/${encodeURIComponent(location.boardId)}/public.json`
-      : "";
+    const endpoint = apiUrl && location?.channelId
+      ? `${apiUrl}/api/public?guild=${encodeURIComponent(location.guildId)}&channel=${encodeURIComponent(location.channelId)}`
+      : databaseUrl && location
+        ? `${databaseUrl}/guilds/${encodeURIComponent(location.guildId)}/boards/${encodeURIComponent(location.boardId)}/public.json`
+        : '';
 
     function statusOnline() {
       const label = location?.channelId ? `channel ${location.channelId}` : location?.boardId;
@@ -475,7 +489,7 @@
       if (stopped || inFlight) return;
       inFlight = true;
       try {
-        if (!databaseUrl) {
+        if (!databaseUrl && !apiUrl) {
           if (demoMode) {
             onStatus?.("demo", "Demo mode is explicitly enabled");
             onData?.(normalizeTournament(DEMO_STATE), {
@@ -513,7 +527,8 @@
             redirect: "error",
             referrerPolicy: "no-referrer",
             signal: controller.signal,
-            headers: { "Cache-Control": "no-cache" }
+            // Cloudflare uses a simple CORS GET; the Firebase fallback retains no-cache.
+            headers: apiUrl ? {} : { "Cache-Control": "no-cache" }
           });
         } finally {
           window.clearTimeout(timeout);
@@ -559,7 +574,8 @@
     }
 
     function startLiveStream() {
-      if (!endpoint || typeof window.EventSource !== "function") return;
+      // A D1 JSON endpoint is not Firebase SSE: opening EventSource wastes quota.
+      if (apiUrl || !endpoint || typeof window.EventSource !== "function") return;
       try {
         eventSource = new window.EventSource(endpoint, { withCredentials: false });
         eventSource.addEventListener("open", () => {
